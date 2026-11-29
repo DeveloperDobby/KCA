@@ -64,6 +64,19 @@ jobs:
           python -m pip install --quiet --upgrade pip
           python -m pip install --quiet -r requirements.txt
 
+      # 진단용: 이 러너(IP)에서 pf.kakao.com 까지 DNS/TCP/TLS/HTTP 가 되는지 한 번 찍어 둡니다.
+      # 실패해도 감시는 그대로 시작합니다. 결과는 이 step 로그와 실행 요약의 경고(annotation)에 남습니다.
+      - name: Check network path to pf.kakao.com
+        continue-on-error: true
+        run: |
+          if curl -sS -o /dev/null --max-time 20 \
+              -w 'pf.kakao.com ip=%{remote_ip} dns=%{time_namelookup}s connect=%{time_connect}s tls=%{time_appconnect}s first_byte=%{time_starttransfer}s http=%{http_code}\n' \
+              https://pf.kakao.com/; then
+            echo "pf.kakao.com reachable from this runner."
+          else
+            echo "::warning title=Kakao unreachable::이 러너에서 pf.kakao.com 에 연결하지 못했습니다. 위 curl 오류(시간 초과/연결 거부/DNS)를 확인하세요."
+          fi
+
       - name: Monitor Kakao channel posts every minute
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
@@ -79,5 +92,14 @@ jobs:
           CHECK_INTERVAL_SECONDS: "60"
           # 358 minutes: slightly shorter than timeout-minutes: 359 for clean shutdown.
           RUN_DURATION_SECONDS: "21480"
-          ERROR_ALERT_COOLDOWN_SECONDS: "1800"
+          # 장애 알림 정책: 연속 N회 실패 시 첫 알림(멘션) → 계속되면 COOLDOWN 마다 리마인더(멘션 없음)
+          # → 복구되면 즉시 ✅ 알림. 이전처럼 30분마다 @everyone 이 반복되지 않습니다.
+          ERROR_ALERT_AFTER_FAILURES: "3"
+          ERROR_ALERT_COOLDOWN_SECONDS: "10800"
+          # 장애 중 확인 간격을 60 → 120 → 240 → 최대 300초로 늘려 막힌 서버를 계속 두드리지 않습니다.
+          ERROR_BACKOFF_MAX_SECONDS: "300"
+          # 요청 타임아웃(연결/응답)과 자동 재시도. 이전 값은 25초 단일 타임아웃, 재시도 없음.
+          KAKAO_CONNECT_TIMEOUT_SECONDS: "5"
+          KAKAO_READ_TIMEOUT_SECONDS: "15"
+          KAKAO_HTTP_RETRIES: "1"
         run: python kakao_monitor.py --loop
