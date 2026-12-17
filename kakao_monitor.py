@@ -9,6 +9,9 @@ import ssl
 import sys
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
+from email.utils import parsedate_to_datetime
+from threading import Lock
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterable
@@ -32,17 +35,16 @@ DEFAULT_RUN_DURATION_SECONDS = 21_480
 DEFAULT_ERROR_ALERT_COOLDOWN_SECONDS = 10_800
 # 일시적인 끊김에 @멘션이 울리지 않도록, 연속 N회 실패해야 첫 장애 알림을 보냅니다.
 DEFAULT_ERROR_ALERT_AFTER_FAILURES = 3
-# 장애 중에는 확인 간격을 interval → 2배 → 4배 … 로 늘리되 이 값을 넘기지 않습니다.
-DEFAULT_ERROR_BACKOFF_MAX_SECONDS = 300
+# 일반 장애는 채널별 60 → 120초로 제한합니다. 접근 제한은 별도의 상한을 적용합니다.
+DEFAULT_ERROR_BACKOFF_MAX_SECONDS = 120
+DEFAULT_RATE_LIMIT_BACKOFF_MAX_SECONDS = 300
 # requests timeout=(연결, 응답). 카카오 API 는 평소 1초 안에 응답하므로 짧게 잡고 재시도로 보완합니다.
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 5.0
 DEFAULT_READ_TIMEOUT_SECONDS = 15.0
 DEFAULT_HTTP_RETRIES = 1
-# 한 회차에서 서로 다른 채널이 연속으로 이 횟수만큼 네트워크 오류를 내면 pf.kakao.com 자체에 닿지 않는
-# 상황으로 보고 남은 채널은 이번 회차에서 건너뜁니다(채널 수 × 타임아웃만큼 붙잡혀 있는 것을 방지).
-NETWORK_FAILURES_BEFORE_SKIP = 2
 MAX_SEEN_IDS_PER_CHANNEL = 1_000
-RETRY_STATUS_CODES = (429, 500, 502, 503, 504)
+RETRY_STATUS_CODES = (500, 502, 503, 504)
+DISCORD_SEND_LOCK = Lock()
 DISCORD_CONTENT_LIMIT = 1_990
 
 LEVEL_ICON = {
@@ -92,13 +94,14 @@ class HttpSettings:
     retries: int
 
 
-@dataclass
-class OutageState:
+@dataclass(frozen=True)
+class ChannelStatus:
+    successes: int = 0
+    errors: int = 0
     consecutive_failures: int = 0
-    started_monotonic: float | None = None
+    error: str = ""
     started_text: str = ""
-    alert_sent: bool = False
-    last_alert_monotonic: float | None = None
+    next_check: float = 0.0
 
 
 class KakaoFetchError(RuntimeError):
@@ -118,6 +121,7 @@ class KakaoFetchError(RuntimeError):
         status: int | None = None,
         elapsed: float | None = None,
         attempts: int | None = None,
+        retry_after: float | None = None,
     ) -> None:
         self.kind = kind
         self.reason = reason
@@ -125,6 +129,7 @@ class KakaoFetchError(RuntimeError):
         self.status = status
         self.elapsed = elapsed
         self.attempts = attempts
+        self.retry_after = retry_after
         super().__init__(f"{reason}{self.timing_text()}")
 
     def timing_text(self) -> str:
@@ -423,7 +428,7 @@ def build_session(retries: int) -> requests.Session:
         status_forcelist=RETRY_STATUS_CODES,
         allowed_methods=frozenset({"GET"}),
         raise_on_status=False,
-        # 429 의 Retry-After 가 길게 오면 루프 전체가 멈출 수 있어 무시하고, 루프 단계 백오프로 대신 처리합니다.
+        # 429는 여기서 재시도하지 않고 채널별 스케줄러에서 Retry-After를 적용합니다.
         respect_retry_after_header=False,
     )
     adapter = HTTPAdapter(max_retries=retry, pool_connections=1, pool_maxsize=2)
@@ -528,6 +533,22 @@ def describe_http_status(status: int) -> str:
     return f"HTTP {status}" + (f" — {hint}" if hint else "")
 
 
+def parse_retry_after(value: str | None) -> float | None:
+    """HTTP Retry-After (delta-seconds or HTTP-date), with invalid values ignored."""
+    if not value:
+        return None
+    value = value.strip()
+    try:
+        if value.isascii() and value.isdecimal():
+            return float(int(value))
+        when = parsedate_to_datetime(value)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 def fetch_json(target: ChannelTarget, *, http: HttpSettings) -> dict[str, Any]:
     masked = target.target_key[:12]
     started = time.monotonic()
@@ -556,6 +577,7 @@ def fetch_json(target: ChannelTarget, *, http: HttpSettings) -> dict[str, Any]:
             channel=masked,
             status=response.status_code,
             elapsed=elapsed,
+            retry_after=parse_retry_after(response.headers.get("Retry-After")),
         )
 
     try:
@@ -739,60 +761,20 @@ def build_system_payload(
     }
 
 
-def build_outage_payload(
-    error: BaseException,
-    *,
-    outage: OutageState,
-    kind: str,
-    next_sleep: float,
-    cooldown_seconds: int,
-    tz_name: str,
-) -> dict[str, Any]:
-    now = time.monotonic()
-    started = outage.started_monotonic if outage.started_monotonic is not None else now
-    if kind == "start":
-        title, level, mention = "카카오 채널 감시 장애", "error", True
-    else:
-        title, level, mention = "카카오 채널 감시 장애 계속", "warning", False
-
-    if isinstance(error, AllChannelsFailed):
-        detail = str(error)
-        hint = error.hint()
-    else:
-        detail = f"{type(error).__name__}: {short_error_text(error, max_len=600)}"
-        hint = ""
-
-    lines = [
-        f"연속 {outage.consecutive_failures}회 확인 실패 · 시작 {outage.started_text} · "
-        f"경과 {format_duration(now - started)}",
-        f"다음 확인 {format_duration(next_sleep)} 후. 복구되면 바로 알리고, "
-        f"계속되면 {format_duration(cooldown_seconds)}마다 다시 알립니다.",
-        "",
-        detail,
-    ]
-    if hint:
-        lines += ["", f"💡 {hint}"]
-    return build_system_payload(title=title, body="\n".join(lines), level=level, tz_name=tz_name, mention=mention)
-
-
-def build_recovery_payload(outage: OutageState, *, tz_name: str) -> dict[str, Any]:
-    now = time.monotonic()
-    started = outage.started_monotonic if outage.started_monotonic is not None else now
-    body = "\n".join(
-        [
-            f"연속 {outage.consecutive_failures}회 실패 후 다시 정상적으로 확인되었습니다.",
-            f"장애 시간: {outage.started_text}부터 약 {format_duration(now - started)}",
-        ]
-    )
-    return build_system_payload(title="카카오 채널 감시 복구", body=body, level="success", tz_name=tz_name)
-
-
 def send_discord(payload: dict[str, Any]) -> None:
     webhook = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
     if not webhook:
         raise RuntimeError("DISCORD_WEBHOOK_URL secret is empty.")
-    response = requests.post(webhook, json=payload, timeout=20)
-    response.raise_for_status()
+    # One webhook: serialize sends to avoid bursts from parallel channel workers.
+    # Never expose the webhook URL in exception messages or tracebacks.
+    with DISCORD_SEND_LOCK:
+        try:
+            with requests.post(webhook, json=payload, timeout=20) as response:
+                response.raise_for_status()
+        except requests.RequestException as error:
+            status = error.response.status_code if error.response is not None else None
+            detail = f"HTTP {status}" if status is not None else type(error).__name__
+            raise RuntimeError(f"Discord webhook failed: {detail}") from None
 
 
 def trim_seen_ids(seen_ids: set[str], current_posts: list[KakaoPost]) -> set[str]:
@@ -853,9 +835,24 @@ def check_target_once(
     return sent, True
 
 
+def check_with_own_session(
+    target: ChannelTarget,
+    *,
+    tz_name: str,
+    notify_on_bootstrap: bool,
+    connect_timeout: float,
+    read_timeout: float,
+    retries: int,
+) -> tuple[int, bool]:
+    with build_session(retries) as session:
+        return check_target_once(
+            target, {}, tz_name=tz_name, notify_on_bootstrap=notify_on_bootstrap,
+            http=HttpSettings(session, connect_timeout, read_timeout, retries),
+        )
+
+
 def run_once(
     targets: list[ChannelTarget],
-    seen_by_channel: dict[str, set[str]],
     *,
     tz_name: str,
     notify_on_bootstrap: bool,
@@ -863,66 +860,139 @@ def run_once(
 ) -> int:
     if not targets:
         raise RuntimeError("No Kakao profile ids configured. Set the KAKAO_PROFILE_IDS GitHub Secret.")
-
     total_sent = 0
-    success_count = 0
     failures: list[tuple[str, BaseException]] = []
-    skipped: list[str] = []
-    network_failures_in_a_row = 0
-
-    for index, target in enumerate(targets):
-        masked = target.target_key[:12]
-        # 이번 회차에 이미 성공한 채널이 있으면 서버에는 닿는 것이므로 건너뛰지 않습니다
-        # (특정 채널 하나가 계속 느려도 뒤 채널들이 확인되지 않는 일을 막기 위함).
-        if success_count == 0 and network_failures_in_a_row >= NETWORK_FAILURES_BEFORE_SKIP:
-            skipped = [item.target_key[:12] for item in targets[index:]]
-            log(
-                f"Skipping {len(skipped)} remaining channel(s) this round: "
-                f"{network_failures_in_a_row} channels in a row could not reach Kakao."
-            )
-            break
-        try:
-            sent, success = check_target_once(
-                target,
-                seen_by_channel,
-                tz_name=tz_name,
+    with ThreadPoolExecutor(max_workers=len(targets), thread_name_prefix="kakao-once") as pool:
+        futures = {
+            pool.submit(
+                check_with_own_session, target, tz_name=tz_name,
                 notify_on_bootstrap=notify_on_bootstrap,
-                http=http,
-            )
-            total_sent += sent
-            if success:
-                success_count += 1
-            network_failures_in_a_row = 0
-        except Exception as error:
-            failures.append((masked, error))
-            log(f"Channel {masked} failed: {error}")
-            if isinstance(error, KakaoFetchError):
-                cause = error.__cause__
-                if cause is not None:
-                    log(f"Underlying error for channel {masked}: {type(cause).__name__}: {short_error_text(cause, max_len=400)}")
-            else:
-                log(traceback.format_exc())
-            if isinstance(error, KakaoFetchError) and error.kind == "network":
-                network_failures_in_a_row += 1
-            else:
-                network_failures_in_a_row = 0
-
-    if success_count == 0:
-        raise AllChannelsFailed(total=len(targets), failures=failures, skipped=skipped)
-
-    if failures:
-        log(f"Some channels failed ({len(failures)}), but {success_count}/{len(targets)} channel(s) succeeded.")
-
-    log(f"All-channel check finished. channels={len(targets)}, successes={success_count}, alerts={total_sent}.")
+                connect_timeout=http.connect_timeout, read_timeout=http.read_timeout,
+                retries=http.retries,
+            ): target for target in targets
+        }
+        for future in as_completed(futures):
+            target = futures[future]
+            try:
+                sent, _ = future.result()
+                total_sent += sent
+            except Exception as error:
+                failures.append((target.target_key[:12], error))
+                log(f"Channel {target.target_key[:12]} failed: {error}")
+    if len(failures) == len(targets):
+        raise AllChannelsFailed(total=len(targets), failures=failures, skipped=[])
+    log(f"All-channel check finished. channels={len(targets)}, successes={len(targets)-len(failures)}, alerts={total_sent}.")
     return total_sent
 
 
 def backoff_interval(base: int, consecutive_failures: int, maximum: int) -> int:
-    """장애 중 확인 간격: base, base*2, base*4 … 단, max(base, maximum) 을 넘지 않음."""
-    if consecutive_failures <= 1:
-        return base
-    cap = max(base, maximum)
-    return min(cap, base * (2 ** min(consecutive_failures - 1, 16)))
+    """Start-to-start target interval: base, 2*base, ... capped at maximum."""
+    return min(max(base, maximum), base * 2 ** min(max(0, consecutive_failures - 1), 16))
+
+
+def next_check_time(
+    started: float,
+    finished: float,
+    interval: int,
+    consecutive_failures: int,
+    error: Exception | None,
+    error_backoff_max: int,
+    rate_limit_backoff_max: int,
+) -> float:
+    if error is None:
+        return max(finished, started + interval)
+    restricted = isinstance(error, KakaoFetchError) and error.status in {403, 429}
+    maximum = rate_limit_backoff_max if restricted else error_backoff_max
+    period = backoff_interval(interval, consecutive_failures, maximum)
+    next_at = max(finished, started + period)
+    # A server-specified cooldown starts at the end of the failed request and
+    # takes priority over our own cap. Other channels have their own schedules.
+    if isinstance(error, KakaoFetchError) and error.retry_after is not None:
+        next_at = max(next_at, finished + error.retry_after)
+    return next_at
+
+
+def run_channel_loop(
+    target: ChannelTarget,
+    *,
+    deadline: float,
+    interval_seconds: int,
+    tz_name: str,
+    notify_on_bootstrap: bool,
+    http: HttpSettings,
+    error_backoff_max_seconds: int,
+    rate_limit_backoff_max_seconds: int,
+    statuses: dict[str, ChannelStatus],
+    status_lock: Any,
+) -> ChannelStatus:
+    """One channel, one worker, one HTTP session, one private seen-ID map."""
+    key = target.target_key
+    masked = key[:12]
+    seen_by_channel: dict[str, set[str]] = {}
+    state = ChannelStatus()
+    with build_session(http.retries) as session:
+        own_http = HttpSettings(session, http.connect_timeout, http.read_timeout, http.retries)
+        while time.monotonic() < deadline:
+            started = time.monotonic()
+            error: Exception | None = None
+            try:
+                check_target_once(target, seen_by_channel, tz_name=tz_name,
+                                  notify_on_bootstrap=notify_on_bootstrap, http=own_http)
+            except Exception as exc:
+                error = exc
+                log(f"Channel {masked} failed: {exc}")
+                if not isinstance(exc, KakaoFetchError):
+                    log(traceback.format_exc())
+            finished = time.monotonic()
+            failures = state.consecutive_failures + 1 if error is not None else 0
+            next_at = next_check_time(started, finished, interval_seconds, failures, error,
+                                      error_backoff_max_seconds, rate_limit_backoff_max_seconds)
+            if error is None and state.consecutive_failures:
+                log(f"Channel {masked} recovered after {state.consecutive_failures} failure(s).")
+            state = ChannelStatus(
+                successes=state.successes + int(error is None),
+                errors=state.errors + int(error is not None),
+                consecutive_failures=failures,
+                error=short_error_text(error, max_len=220) if error is not None else "",
+                started_text=(state.started_text or now_text(tz_name)) if error is not None else "",
+                next_check=next_at,
+            )
+            with status_lock:
+                statuses[key] = state
+            sleep_seconds = max(0.0, min(next_at, deadline) - time.monotonic())
+            log(f"Channel {masked}: check took {finished-started:.1f}s; failures={failures}; sleeping {sleep_seconds:.1f}s.")
+            if sleep_seconds > 0:
+                time.sleep(sleep_seconds)
+    return state
+
+
+def build_channel_health_payload(
+    active: dict[str, ChannelStatus],
+    reported: set[str],
+    *,
+    total: int,
+    tz_name: str,
+    cooldown: int,
+) -> dict[str, Any]:
+    now = time.monotonic()
+    recovered = reported - active.keys()
+    lines = []
+    if active:
+        lines.append(f"연속 장애 기준에 도달한 채널: {len(active)}/{total}개 (채널별 독립 재확인)")
+        for key, status in sorted(active.items()):
+            lines.append(f"• {key[:12]}: {status.consecutive_failures}회 실패 · 시작 {status.started_text} · "
+                         f"다음 확인 약 {format_duration(max(0, status.next_check-now))} 후 · {status.error}")
+        lines.append(f"장애가 계속되면 {format_duration(cooldown)}마다 다시 알립니다.")
+    if recovered:
+        lines.append("복구된 채널: " + ", ".join(sorted(key[:12] for key in recovered)))
+    if not active:
+        title, level = "카카오 채널 감시 복구", "success"
+    elif not reported:
+        title, level = "카카오 채널 감시 장애", "error"
+    else:
+        title, level = "카카오 채널 감시 장애 현황", "warning"
+    return build_system_payload(title=title, body="\n".join(lines), level=level,
+                                tz_name=tz_name, mention=bool(active and not reported))
 
 
 def run_loop(
@@ -936,118 +1006,65 @@ def run_loop(
     error_alert_cooldown_seconds: int,
     error_alert_after_failures: int,
     error_backoff_max_seconds: int,
+    rate_limit_backoff_max_seconds: int,
     http: HttpSettings,
 ) -> int:
-    """Run checks repeatedly inside one GitHub Actions execution.
-
-    No state file is read or committed. At the start of each execution, the first
-    successful check lists current posts into memory. During that same execution,
-    later checks compare against the in-memory baseline and alert only for new ids.
-
-    Error alerts are sent per outage, not per failed check:
-      - first alert (with mention) after N consecutive failed checks,
-      - a reminder (no mention) every cooldown seconds while still failing,
-      - a recovery alert as soon as a check succeeds again.
-    """
-    started = time.monotonic()
-    deadline = started + duration_seconds
-    iteration = 0
-    success_count = 0
-    error_count = 0
-    seen_by_channel: dict[str, set[str]] = {}
-    outage = OutageState()
+    """Independent monotonic schedules; aggregate health alerts without blocking polling."""
+    if not targets:
+        raise RuntimeError("No Kakao profile ids configured. Set the KAKAO_PROFILE_IDS GitHub Secret.")
+    deadline = time.monotonic() + duration_seconds
+    statuses = {target.target_key: ChannelStatus() for target in targets}
+    status_lock = Lock()
+    reported: set[str] = set()
+    last_alert = float("-inf")
+    retry_alert_at = float("-inf")
     webhook_ready = error_discord and bool(os.environ.get("DISCORD_WEBHOOK_URL", "").strip())
+    log(f"Loop mode: channels={len(targets)}, independent workers={len(targets)}, "
+        f"interval={interval_seconds}s, duration={duration_seconds}s, "
+        f"backoff_max={error_backoff_max_seconds}s, rate_limit_max={rate_limit_backoff_max_seconds}s, "
+        "state=memory-only")
 
-    log(
-        "Loop mode enabled. "
-        f"channels={len(targets)}, interval={interval_seconds}s, duration={duration_seconds}s, "
-        f"timeout=({http.connect_timeout:g}s connect, {http.read_timeout:g}s read), retries={http.retries}, "
-        f"alert_after={error_alert_after_failures} failures, reminder={error_alert_cooldown_seconds}s, "
-        f"backoff_max={error_backoff_max_seconds}s, state=memory-only"
-    )
-
-    while True:
-        if time.monotonic() >= deadline:
-            break
-
-        iteration += 1
-        log(f"Loop check #{iteration} started.")
-        next_sleep: float = interval_seconds
+    def check_health() -> None:
+        nonlocal reported, last_alert, retry_alert_at
+        if not webhook_ready:
+            return
+        with status_lock:
+            active = {key: status for key, status in statuses.items()
+                      if status.consecutive_failures >= error_alert_after_failures}
+        now = time.monotonic()
+        changed = set(active) != reported
+        reminder = bool(active) and now - last_alert >= error_alert_cooldown_seconds
+        if now < retry_alert_at or not (changed or reminder):
+            return
         try:
-            run_once(
-                targets,
-                seen_by_channel,
-                tz_name=tz_name,
-                notify_on_bootstrap=notify_on_bootstrap,
-                http=http,
-            )
-            success_count += 1
-            if outage.consecutive_failures:
-                started_at = outage.started_monotonic if outage.started_monotonic is not None else time.monotonic()
-                log(
-                    f"Recovered after {outage.consecutive_failures} failed check(s), "
-                    f"downtime {format_duration(time.monotonic() - started_at)}."
-                )
-                if outage.alert_sent and webhook_ready:
-                    try:
-                        send_discord(build_recovery_payload(outage, tz_name=tz_name))
-                    except Exception as discord_error:
-                        log(f"Failed to send recovery alert to Discord: {discord_error}")
-            outage = OutageState()
+            send_discord(build_channel_health_payload(active, reported, total=len(targets),
+                         tz_name=tz_name, cooldown=error_alert_cooldown_seconds))
         except Exception as error:
-            error_count += 1
-            now = time.monotonic()
-            if outage.consecutive_failures == 0:
-                outage.started_monotonic = now
-                outage.started_text = now_text(tz_name)
-            outage.consecutive_failures += 1
-            next_sleep = backoff_interval(interval_seconds, outage.consecutive_failures, error_backoff_max_seconds)
-            log(f"Loop check #{iteration} failed ({outage.consecutive_failures} in a row): {error}")
-            if not isinstance(error, AllChannelsFailed):
-                log(traceback.format_exc())
+            log(f"Failed to send channel health alert: {error}")
+            retry_alert_at = time.monotonic() + min(60, interval_seconds)
+        else:
+            reported = set(active)
+            last_alert = time.monotonic()
+            retry_alert_at = float("-inf")
 
-            alert_kind = ""
-            if outage.consecutive_failures >= error_alert_after_failures:
-                if not outage.alert_sent:
-                    alert_kind = "start"
-                elif (
-                    outage.last_alert_monotonic is None
-                    or now - outage.last_alert_monotonic >= error_alert_cooldown_seconds
-                ):
-                    alert_kind = "reminder"
-            else:
-                log(f"Discord error alert waits until {error_alert_after_failures} consecutive failures.")
-
-            if alert_kind and webhook_ready:
-                try:
-                    send_discord(
-                        build_outage_payload(
-                            error,
-                            outage=outage,
-                            kind=alert_kind,
-                            next_sleep=next_sleep,
-                            cooldown_seconds=error_alert_cooldown_seconds,
-                            tz_name=tz_name,
-                        )
-                    )
-                    outage.alert_sent = True
-                    outage.last_alert_monotonic = time.monotonic()
-                    log(f"Discord {alert_kind} error alert sent.")
-                except Exception as discord_error:
-                    log(f"Failed to send error alert to Discord: {discord_error}")
-
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        sleep_seconds = min(next_sleep, remaining)
-        log(f"Sleeping {sleep_seconds:.0f}s before next check.")
-        time.sleep(sleep_seconds)
-
-    log(
-        "Loop mode finished. "
-        f"checks={iteration}, successes={success_count}, errors={error_count}."
-    )
-    return 0 if success_count > 0 else 1
+    with ThreadPoolExecutor(max_workers=len(targets), thread_name_prefix="kakao") as pool:
+        futures = [pool.submit(
+            run_channel_loop, target, deadline=deadline, interval_seconds=interval_seconds,
+            tz_name=tz_name, notify_on_bootstrap=notify_on_bootstrap, http=http,
+            error_backoff_max_seconds=error_backoff_max_seconds,
+            rate_limit_backoff_max_seconds=rate_limit_backoff_max_seconds,
+            statuses=statuses, status_lock=status_lock,
+        ) for target in targets]
+        while True:
+            _, pending = wait(futures, timeout=1)
+            check_health()
+            if not pending:
+                break
+        results = [future.result() for future in futures]
+    successes = sum(result.successes for result in results)
+    errors = sum(result.errors for result in results)
+    log(f"Loop mode finished. checks={successes+errors}, successes={successes}, errors={errors}.")
+    return 0 if successes else 1
 
 
 def main() -> int:
@@ -1074,7 +1091,7 @@ def main() -> int:
         "--interval-seconds",
         type=int,
         default=env_int("CHECK_INTERVAL_SECONDS", DEFAULT_CHECK_INTERVAL_SECONDS, minimum=1),
-        help="Seconds between checks in --loop mode. Default: 60.",
+        help="Target start-to-start interval per channel in --loop mode. Default: 60.",
     )
     parser.add_argument(
         "--duration-seconds",
@@ -1098,7 +1115,13 @@ def main() -> int:
         "--error-backoff-max-seconds",
         type=int,
         default=env_int("ERROR_BACKOFF_MAX_SECONDS", DEFAULT_ERROR_BACKOFF_MAX_SECONDS, minimum=1),
-        help="During an outage the check interval doubles up to this many seconds. Default: 300.",
+        help="Per-channel backoff cap for ordinary errors. Default: 120.",
+    )
+    parser.add_argument(
+        "--rate-limit-backoff-max-seconds",
+        type=int,
+        default=env_int("RATE_LIMIT_BACKOFF_MAX_SECONDS", DEFAULT_RATE_LIMIT_BACKOFF_MAX_SECONDS, minimum=1),
+        help="Per-channel backoff cap for 403/429; Retry-After takes priority. Default: 300.",
     )
     parser.add_argument(
         "--connect-timeout",
@@ -1116,7 +1139,7 @@ def main() -> int:
         "--http-retries",
         type=int,
         default=env_int("KAKAO_HTTP_RETRIES", DEFAULT_HTTP_RETRIES, minimum=0),
-        help="Automatic retries per request for timeouts, dropped connections and 429/5xx. Default: 1.",
+        help="Automatic retries per request for timeouts, dropped connections and 5xx. Default: 1.",
     )
     parser.add_argument(
         "--no-error-discord",
@@ -1124,6 +1147,12 @@ def main() -> int:
         help="Do not send Discord error alerts.",
     )
     args = parser.parse_args()
+
+    if min(args.interval_seconds, args.duration_seconds, args.error_alert_after_failures,
+           args.error_alert_cooldown_seconds, args.error_backoff_max_seconds, args.rate_limit_backoff_max_seconds) < 1:
+        parser.error("Intervals, duration and alert thresholds must be positive.")
+    if args.connect_timeout <= 0 or args.read_timeout <= 0:
+        parser.error("HTTP timeouts must be positive.")
 
     profile_ids = split_profile_ids(args.profile_ids) if args.profile_ids.strip() else load_profile_ids_from_env()
     targets = build_targets(profile_ids)
@@ -1147,13 +1176,13 @@ def main() -> int:
                 error_alert_cooldown_seconds=args.error_alert_cooldown_seconds,
                 error_alert_after_failures=args.error_alert_after_failures,
                 error_backoff_max_seconds=args.error_backoff_max_seconds,
+                rate_limit_backoff_max_seconds=args.rate_limit_backoff_max_seconds,
                 http=http,
             )
 
         # One-shot mode has no previous state to compare against, so it only builds the baseline in memory.
         run_once(
             targets,
-            {},
             tz_name=args.timezone,
             notify_on_bootstrap=args.notify_on_bootstrap,
             http=http,
@@ -1178,6 +1207,8 @@ def main() -> int:
             except Exception as discord_error:
                 log(f"Failed to send error alert to Discord: {discord_error}")
         return 1
+    finally:
+        http.session.close()
 
 
 if __name__ == "__main__":
